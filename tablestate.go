@@ -15,23 +15,14 @@
 package delta
 
 import (
-	"bytes"
-	"context"
 	"errors"
 	"fmt"
-	"reflect"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/apache/arrow/go/v14/arrow"
-	"github.com/apache/arrow/go/v14/arrow/array"
-	"github.com/apache/arrow/go/v14/arrow/memory"
-	"github.com/apache/arrow/go/v14/parquet/file"
-	"github.com/apache/arrow/go/v14/parquet/pqarrow"
-	"github.com/chelseajonesr/rfarrow"
 	"github.com/rivian/delta-go/storage"
 )
 
@@ -363,146 +354,14 @@ func actionFromCheckpointEntry(checkpointEntry *CheckpointEntry) (Action, error)
 	return action, nil
 }
 
+// processCheckpointBytes is stubbed in this fork (see the package comment in
+// ondiskstate.go): the upstream implementation decodes the checkpoint Parquet file via
+// apache/arrow/go/v14/parquet/pqarrow, which conflicts with apache/iceberg-go's Arrow
+// dependency when both are linked in the same process. This fork's connector never calls
+// CreateCheckpoint, so tables it writes never have a checkpoint file to read; this only
+// becomes reachable against a table a different writer has checkpointed.
 func (tableState *TableState) processCheckpointBytes(checkpointBytes []byte, part int, config *OptimizeCheckpointConfiguration) (returnErr error) {
-	concurrentCheckpointRead := tableState.onDiskOptimization && config.ConcurrentCheckpointRead > 1
-	var processEntryAction = func(checkpointEntry *CheckpointEntry) error {
-		action, err := actionFromCheckpointEntry(checkpointEntry)
-		if err != nil {
-			return err
-		}
-
-		if action != nil {
-			if concurrentCheckpointRead {
-				tableState.concurrentUpdateMutex.Lock()
-				defer tableState.concurrentUpdateMutex.Unlock()
-			}
-			err := tableState.processAction(action)
-			if err != nil {
-				return err
-			}
-		} else {
-			if !tableState.onDiskOptimization {
-				// This is expected during optimized on-disk reading but not otherwise
-				return errors.New("no action found in checkpoint record")
-			}
-		}
-		return nil
-	}
-
-	bytesReader := bytes.NewReader(checkpointBytes)
-	parquetReader, err := file.NewParquetReader(bytesReader)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if err := parquetReader.Close(); err != nil {
-			returnErr = errors.Join(errors.New("failed to close Parquet reader"), err)
-		}
-	}()
-
-	parquetSchema := parquetReader.MetaData().Schema
-	fileReader, err := pqarrow.NewFileReader(parquetReader, pqarrow.ArrowReadProperties{BatchSize: 10, Parallel: true}, memory.DefaultAllocator)
-	if err != nil {
-		return err
-	}
-	arrowSchema, err := fileReader.Schema()
-	if err != nil {
-		return err
-	}
-	arrowFieldList := arrowSchema.Fields()
-
-	// For on-disk optimization, don't load add/remove into memory
-	inMemoryCols := make([]int, 0, 150)
-	for i := 0; i < parquetSchema.NumColumns(); i++ {
-		columnPath := parquetSchema.Column(i).ColumnPath().String()
-		if !tableState.onDiskOptimization || (!strings.HasPrefix(columnPath, "add") && !strings.HasPrefix(columnPath, "remove")) {
-			inMemoryCols = append(inMemoryCols, i)
-		}
-	}
-
-	// Get mappings between struct member names and parquet/arrow names so we don't have to look them up repeatedly
-	// during record assignments
-	var fieldExclusions []string
-	if tableState.onDiskOptimization {
-		fieldExclusions = []string{"Add", "Remove"}
-	}
-	inMemoryIndexMappings, err := rfarrow.MapGoStructFieldNamesToArrowIndices[CheckpointEntry](arrowFieldList, fieldExclusions, true, true)
-	if err != nil {
-		return err
-	}
-
-	// Read all row groups and process in-memory actions
-	var tbl arrow.Table
-	if tableState.onDiskOptimization {
-		rgs := []int{}
-		for i := 0; i < parquetReader.NumRowGroups(); i++ {
-			rgs = append(rgs, i)
-		}
-		tbl, err = fileReader.ReadRowGroups(context.Background(), inMemoryCols, rgs)
-	} else {
-		tbl, err = fileReader.ReadTable(context.Background())
-	}
-	if err != nil {
-		return err
-	}
-	defer tbl.Release()
-
-	tableReader := array.NewTableReader(tbl, 0)
-	defer tableReader.Release()
-
-	for tableReader.Next() {
-		// the record contains a batch of rows
-		record := tableReader.Record()
-
-		entries := make([]*CheckpointEntry, record.NumRows())
-		entryValues := make([]reflect.Value, record.NumRows())
-		for j := int64(0); j < record.NumRows(); j++ {
-			t := new(CheckpointEntry)
-			entries[j] = t
-			entryValues[j] = reflect.ValueOf(t)
-		}
-
-		err = rfarrow.SetGoStructsFromArrowArrays(entryValues, record.Columns(), inMemoryIndexMappings, 0)
-		if err != nil {
-			return err
-		}
-		for j := int64(0); j < record.NumRows(); j++ {
-			err = processEntryAction(entries[j])
-			if err != nil {
-				return err
-			}
-		}
-		if err != nil {
-			return err
-		}
-	}
-
-	// Save the part file for on disk optimization
-	if tableState.onDiskOptimization {
-		// The non-add, non-remove columns will be almost entirely nulls, so picking out just add and remove
-		// slows us down here for a very minimal improvement in file size.
-		// Instead we just write out the entire file.
-		onDiskFile := storage.PathFromIter([]string{config.WorkingFolder.Raw, fmt.Sprintf("intermediate.%d.parquet", part)})
-
-		if err := config.WorkingStore.Put(onDiskFile, checkpointBytes); err != nil {
-			return errors.Join(errors.New("failed to add checkpoint bytes to on-disk file"), err)
-		}
-
-		func() {
-			tableState.concurrentUpdateMutex.Lock()
-			defer tableState.concurrentUpdateMutex.Unlock()
-			tableState.onDiskTempFiles = append(tableState.onDiskTempFiles, onDiskFile)
-		}()
-
-		// Store the number of add and remove records locally
-		// These counts are required later for generating new checkpoints
-		err = countAddsAndTombstones(tableState, checkpointBytes, arrowSchema, nil)
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return ErrArrowCheckpointReadingNotSupported
 }
 
 // Prepare the table state for checkpointing by updating tombstones

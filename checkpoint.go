@@ -15,21 +15,14 @@
 package delta
 
 import (
-	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
-	"sync/atomic"
 	"time"
 
-	"github.com/apache/arrow/go/v14/parquet"
-	"github.com/apache/arrow/go/v14/parquet/compress"
-	"github.com/chelseajonesr/rfarrow"
 	"github.com/google/uuid"
 	"github.com/rivian/delta-go/storage"
-	"golang.org/x/sync/errgroup"
 )
 
 // CheckPoint holds the metadata for a checkpoint file.
@@ -231,142 +224,14 @@ func DoesCheckpointVersionExist(store storage.ObjectStore, version int64, valida
 	return false, nil
 }
 
-// Create a checkpoint for the given state in the given store
-// Assumes that checkpointing is locked such that no other process is currently trying to write a checkpoint for the same version
-// Applies tombstone expiration first
+// createCheckpointFor is stubbed in this fork (see the package comment in ondiskstate.go):
+// the upstream implementation writes the checkpoint Parquet file via
+// github.com/chelseajonesr/rfarrow, which imports apache/arrow/go/v14/parquet/pqarrow and so
+// conflicts with apache/iceberg-go's Arrow dependency when both are linked in the same
+// process. This fork's connector never calls CreateCheckpoint — manual checkpointing is a
+// documented deferred feature, not implemented in v1 — so this is unreachable in practice.
 func createCheckpointFor(tableState *TableState, store storage.ObjectStore, checkpointConfiguration *CheckpointConfiguration) error {
-	checkpointExists, err := DoesCheckpointVersionExist(store, tableState.Version, false)
-	if err != nil {
-		return err
-	}
-	if checkpointExists {
-		return ErrCheckpointAlreadyExists
-	}
-
-	if err := tableState.prepareStateForCheckpoint(&checkpointConfiguration.ReadWriteConfiguration); err != nil {
-		return errors.Join(errors.New("failed to prepare state for checkpoint"), err)
-	}
-
-	totalRows := tableState.FileCount() + tableState.TombstoneCount() + len(tableState.AppTransactionVersion) + 2
-	numParts := int32(((totalRows - 1) / checkpointConfiguration.MaxRowsPerPart) + 1)
-
-	// From https://github.com/delta-io/delta/blob/master/PROTOCOL.md#checkpoints:
-	// When writing multi-part checkpoints, the data must be clustered (either through hash or range partitioning)
-	// by the 'path' of an added or removed file, or null otherwise. This ensures deterministic content in each
-	// part file in case of multiple attempts to write the files.
-	//
-	// We are not doing this, because we are using a separate checkpointing lock so only one writer can checkpoint
-	// at a time. (Note that this does not apply to external writers such as Spark.)
-
-	var totalBytes int64 = 0
-	var rowsWritten int32 = 0
-
-	generatePart := func(part int) error {
-		partOffsetRow := part * checkpointConfiguration.MaxRowsPerPart
-		checkpointEntries, err := checkpointRows(tableState, partOffsetRow, checkpointConfiguration)
-		if err != nil {
-			return err
-		}
-		atomic.AddInt32(&rowsWritten, int32(len(checkpointEntries)))
-
-		buf := new(bytes.Buffer)
-		props := parquet.NewWriterProperties(
-			parquet.WithCompression(compress.Codecs.Snappy),
-		)
-		err = rfarrow.WriteGoStructsToParquet(checkpointEntries, buf, props)
-		if err != nil {
-			return err
-		}
-		parquetBytes := buf.Bytes()
-		var checkpointFileName string
-		if numParts == 1 {
-			checkpointFileName = fmt.Sprintf("%020d.checkpoint.parquet", tableState.Version)
-		} else {
-			checkpointFileName = fmt.Sprintf("%020d.checkpoint.%010d.%010d.parquet", tableState.Version, part+1, numParts)
-		}
-		checkpointPath := storage.PathFromIter([]string{"_delta_log", checkpointFileName})
-		_, err = store.Head(checkpointPath)
-		if !errors.Is(err, storage.ErrObjectDoesNotExist) {
-			return errors.Join(ErrCheckpointAlreadyExists, fmt.Errorf("checkpoint file %s", checkpointPath.Raw))
-		}
-		err = store.Put(checkpointPath, parquetBytes)
-		if err != nil {
-			return err
-		}
-		atomic.AddInt64(&totalBytes, int64(len(parquetBytes)))
-		return nil
-	}
-
-	// Optional concurrency support
-	if checkpointConfiguration.ReadWriteConfiguration.ConcurrentCheckpointWrite > 1 {
-		g, ctx := errgroup.WithContext(context.Background())
-		partIndexChannel := make(chan int)
-
-		for i := 0; i < checkpointConfiguration.ReadWriteConfiguration.ConcurrentCheckpointWrite; i++ {
-			g.Go(func() error {
-				for part := range partIndexChannel {
-					err := generatePart(part)
-					if err != nil {
-						return err
-					}
-				}
-				return nil
-			})
-		}
-		g.Go(func() error {
-			defer close(partIndexChannel)
-			done := ctx.Done()
-			for part := 0; part < int(numParts); part++ {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				select {
-				case partIndexChannel <- part:
-					continue
-				case <-done:
-					return ctx.Err()
-				}
-			}
-			return ctx.Err()
-		})
-		err := g.Wait()
-		if err != nil {
-			return err
-		}
-	} else {
-		for part := 0; part < int(numParts); part++ {
-			err := generatePart(part)
-			if err != nil {
-				return err
-			}
-		}
-	}
-	if int(rowsWritten) != totalRows {
-		return errors.Join(ErrCheckpointRowCountMismatch, fmt.Errorf("expected %d rows, got %d rows", totalRows, rowsWritten))
-	}
-
-	var reportedParts *int32
-	if numParts > 1 {
-		// Only multipart checkpoints list the parts
-		reportedParts = &numParts
-	}
-
-	checkpoint := CheckPoint{
-		Version:       tableState.Version,
-		Size:          int64(totalRows),
-		SizeInBytes:   totalBytes,
-		Parts:         reportedParts,
-		NumOfAddFiles: int64(tableState.FileCount()),
-	}
-	checkpointBytes, err := json.Marshal(checkpoint)
-	if err != nil {
-		return err
-	}
-	err = store.Put(lastCheckpointPath(), checkpointBytes)
-	if err != nil {
-		return err
-	}
-	return nil
+	return ErrArrowCheckpointReadingNotSupported
 }
 
 // Generate an Add action for a checkpoint (with additional fields) from a basic Add action
