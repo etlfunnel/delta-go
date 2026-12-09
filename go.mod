@@ -1,13 +1,13 @@
 module github.com/rivian/delta-go
 
-go 1.21
+go 1.24
 
 require (
 	cirello.io/dynamolock/v2 v2.0.3
 	github.com/apache/arrow/go/v14 v14.0.2
-	github.com/aws/aws-sdk-go-v2 v1.30.4
+	github.com/aws/aws-sdk-go-v2 v1.49.0
 	github.com/aws/aws-sdk-go-v2/service/dynamodb v1.34.6
-	github.com/aws/smithy-go v1.20.4
+	github.com/aws/smithy-go v1.28.11
 	github.com/chelseajonesr/rfarrow v0.0.0-20241213002207-3b5e11b074f8
 	github.com/go-redsync/redsync/v4 v4.12.1
 	github.com/gofrs/flock v0.8.1
